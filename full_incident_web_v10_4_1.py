@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""ДИВО ДС / Акола — локальная веб-панель 10.2.0. Стандартная библиотека Python 3.9+.
-Windows: py -3 full_incident_web_v10_2_0.py [порт] или двойной щелчок по .py,
+"""ДИВО ДС / Акола — локальная веб-панель 10.4.1. Стандартная библиотека Python 3.9+.
+Windows: py -3 full_incident_web_v10_4_1.py [порт] или двойной щелчок по .py,
 если файлы Python открываются через Python Launcher / Python.
-Linux/macOS: chmod +x full_incident_web_v10_2_0.py   (один раз после скачивания)
-Запуск: ./full_incident_web_v10_2_0.py [порт] или python3 full_incident_web_v10_2_0.py
+Linux/macOS: chmod +x full_incident_web_v10_4_1.py   (один раз после скачивания)
+Запуск: ./full_incident_web_v10_4_1.py [порт] или python3 full_incident_web_v10_4_1.py
 --check-vpn    проверить доступность трёх контуров без входа
 --direct       использовать маршруты ОС без системного HTTP-прокси
 --open-browser открыть вкладку автоматически (по умолчанию)
@@ -95,6 +95,12 @@ INITIAL = {
 }
 DIRECT = ('custom_addit_inst', 'custom_addit_org')
 
+DESCRIPTION_BREAK = re.compile(r"<br[ \t]*/?>", re.I)
+
+def description_text(raw):
+    # Treat only explicit line breaks as markup. Preserve literal technical text.
+    return DESCRIPTION_BREAK.sub("\n", (raw or "").replace("\r\n","\n").replace("\r","\n"))
+
 def wire(data):
     result = dict(data)
     other = dict(result.pop('addit', {}) or {})
@@ -112,6 +118,10 @@ class NoRedirect(HTTPRedirectHandler):
 
 class Failure(Exception):
     pass
+
+
+class Disconnected(Failure):
+    """Transport failure. A pending write may have succeeded."""
 
 
 def network_opener(direct=False, jar=None, tls=None):
@@ -547,10 +557,22 @@ class Session:
             if (self.base == PD33 and path == "/api/token/" and not self.pd33_confirmed
                     and is_name_mismatch(reason)):
                 raise PD33NameMismatch("Имя в сертификате не совпадает с адресом PD33.") from None
-            raise Failure(network_error_message(e)) from None
+            exc = Failure if isinstance(reason, ssl.SSLCertVerificationError) else Disconnected
+            raise exc(network_error_message(e)) from None
+        if resp.code in (408, 429, 500, 502, 503, 504) and (resp.code != 500 or path in ('/api/token/refresh/', '/api/user/me')):
+            raise Disconnected(f'Контур временно недоступен (HTTP {resp.code}).')
         if resp.code == 401 and not path.startswith('/api/token/'):
-            self.token = ''
-            raise Failure('Сессия истекла. Войдите заново. Запрос не повторён.')
+            if getattr(self, '_renewing', False):
+                self.token = ''
+                raise Failure('Сессия истекла. Войдите заново.')
+            self._renewing = True
+            try:
+                self.refresh_auth()
+                if req.get_method() in ('GET', 'OPTIONS') and body is None:
+                    return self.api(path, params, method=method, reply_headers=reply_headers, if_match=if_match)
+                raise Failure('Сессия обновлена. Запрос не повторён. Проверьте результат.')
+            finally:
+                self._renewing = False
         if path.startswith('/api/table/messagecenter_message') and method in ('PATCH', 'OPTIONS', 'GET'):
             if resp.code in (401, 403):
                 raise EditRejected("Акола отклонила запрос. Проверьте права на этот комментарий и срок сессии.")
@@ -1031,7 +1053,7 @@ class Session:
                 continue
             text = label(r[k]) or '—'
             if k == 'description':
-                text = '\n'.join((safe(x) for x in str(r[k] or '').splitlines())) or '—'
+                text = '\n'.join((safe(x) for x in description_text(r[k]).splitlines())) or '—'
             self.log(f"{(names[k] if k != 'state' else 'Статус'):22} {text}")
         if r.get('_fields'):
             self.log('\nДополнительные поля')
@@ -1048,6 +1070,8 @@ class Session:
         for k in patch:
 
             def fmt(v):
+                if k == 'description':
+                    return description_text(v)
                 if k in ('title', 'description') or (k in old.get('_fields', {}) and old['_fields'][k][2] == 'text'):
                     return json.dumps(v, ensure_ascii=False)
                 return label(v) + ' [' + str(ref(v)) + ']' if ref(v) else '—'
@@ -1267,6 +1291,9 @@ class Session:
         try:
             r = self.api('/api/token/refresh/', method='POST')
             self._accept_auth(r)
+        except Disconnected:
+            self.STATE['at'] = time.monotonic() - 241
+            raise
         except Failure:
             self.token = ''
             raise Failure('Не удалось обновить сессию. Войдите заново.') from None
@@ -1365,12 +1392,14 @@ class Session:
                 "number": number}
 
     def ticket_view(self):
-        r = self.STATE['old']
+        r = dict(self.STATE['old'])
+        if 'description' in r:
+            r['description'] = description_text(r['description'])
         out = []
         for k in editable:
             if k in r:
                 ref = bool(tables[k])
-                display_text = label(r[k]) or '—'
+                display_text = (r[k] if k == 'description' else label(r[k])) or '—'
                 if k == 'priority' and valid(display_text):
                     display_text = self.shown(k, display_text)
                 out.append({'k': k, 'name': names[k], 'ref': ref, 'v': value(r[k]) or '', 'text': self.with_mail(k, value(r[k]), display_text)})
@@ -1385,7 +1414,7 @@ class Session:
         if valid(status):
             status = self.shown('state', status)
         return {'number': r['number_task'], 'id': r['id'], 'revision': self.ticket_revision,
-                'state': status, 'fields': out, 'notification': self.notification_view(r),
+                'state': status, 'fields': out, 'template_keys': self.template_keys(), 'notification': self.notification_view(r),
                 'sla_metrics': self.ticket_sla(r['id'],status)}
 
     def meta(self, table):
@@ -1556,6 +1585,13 @@ class Session:
             elif table:
                 new[k] = None
             else:
+                if k == 'description':
+                    v = description_text(v)
+                    if v == description_text(old[k]):
+                        continue
+                    br = DESCRIPTION_BREAK.search(old[k] or '')
+                    if br:
+                        v = v.replace('\n', br.group())
                 limit = extra[3] if extra and isinstance(extra[3], int) else 100000
                 if len(v) > limit:
                     raise Failure("Превышена длина поля " + k)
@@ -2734,7 +2770,7 @@ class Session:
             return self.act(action, data)
         if not isinstance(data,dict) or any(k.startswith("_") for k in data):
             raise Failure("Неверные параметры записи.")
-        if action in ("upload","commentcreate","commentedit"):
+        if action in ("upload","commentcreate","commentedit") or (action == "save" and data.get("source") == "ticket"):
             self.require_ticket(data)
         elif data.get("form_id") != self.body["FormID"]:
             raise Failure("Форма устарела. Проверьте черновик.")
@@ -2806,6 +2842,52 @@ class Session:
                          if f.get("table_url_path") in ("task",self.STATE["table"])
                          and not f.get("deleted") and not f.get("temporary")], "more":len(page)>100}
 
+    def template_keys(self):
+        fields = set(tables) - {"state", "state_model", "customer", "initiator", "service", "category"}
+        if self.STATE["table"] != "incident":
+            fields -= {"request", "task_policy"}
+        return sorted(fields.intersection(self.STATE["old"]))
+
+    def ticket_template(self, d):
+        self.require_ticket(d)
+        old = self.STATE["old"]
+        selected = d.get("fields")
+        edits = d.get("edits", {})
+        if (not isinstance(selected, list) or not selected or not isinstance(edits, dict)
+                or any(k not in self.template_keys() for k in selected)
+                or any(k not in selected or k not in (*editable, *extra_editable(old)) for k in edits)):
+            raise Failure("Проверьте список полей шаблона")
+        x = deepcopy(INITIAL)
+        x.update(title="", description="", customer=None, initiator=None, source=self.portal_source)
+        for k in selected:
+            v = edits.get(k, value(old[k]))
+            if k == 'description' and isinstance(v, str):
+                v = description_text(v)
+            if tables[k]:
+                if not valid(v):
+                    raise Failure("Проверьте значение поля " + names[k])
+            elif not isinstance(v, str):
+                raise Failure("Проверьте текст поля " + names[k])
+            self.assign(x, k, v)
+        if "agent" in selected and "work_group" not in selected:
+            raise Failure("Вместе с исполнителем выберите группу поддержки")
+        if "task_policy" in selected and "request" not in selected:
+            raise Failure("Для переноса SLA выберите сервисную операцию")
+        if "request" in selected:
+            r = self.one("requests", x["request"], ["category","service","requests_type","task_state_model","sla"])
+            if ref(r.get("requests_type")) != x["task_type"]:
+                raise Failure("Операция не подходит для инцидента. Снимите выбор операции и SLA.")
+            for k, src in (("category","category"), ("service","service"), ("state_model","task_state_model")):
+                x[k] = ref(r.get(src))
+                if not valid(x[k]):
+                    raise Failure("У операции не заполнено поле " + names[k])
+            x["state"] = ref(self.one("statemodel", x["state_model"], ["first_state"]).get("first_state"))
+            if not valid(x["state"]):
+                raise Failure("Не найден начальный статус")
+            if "task_policy" not in selected:
+                x["task_policy"] = None
+        return {k:self.getval(x,k) for k in tables}
+
     def act(self, a, d):
         b = self.body
         if a == 'login':
@@ -2840,6 +2922,9 @@ class Session:
             raise Failure("Неизвестный режим")
         if time.monotonic() - self.STATE['at'] > 240:
             self.refresh_auth()
+        if a == "heartbeat":
+            self.api("/api/user/me")
+            return {"connected": True}
         if a == "slameta":
             return self.queue_sla_diagnostics()
         if a == "profile":
@@ -2873,7 +2958,7 @@ class Session:
             if not tables[k]:
                 if len(v) > 100000:
                     raise Failure("Слишком длинное значение")
-                b[k] = v
+                b[k] = description_text(v) if k == 'description' else v
                 # Text edits do not reload the whole form or request mail repeatedly.
                 return {'form_id': b['FormID']}
             if v and not valid(v):
@@ -2917,7 +3002,8 @@ class Session:
                 raise Failure("Недопустимое имя шаблона")
             path = self.folder / (name + '.json')
             if a == 'save':
-                atomic_json(path, {k: self.getval(b, k) for k in tables})
+                record = self.ticket_template(d) if d.get("source") == "ticket" else {k: self.getval(b, k) for k in tables}
+                atomic_json(path, record)
                 return {'message': 'Шаблон сохранён'}
             if path.stat().st_size > 1000000:
                 raise Failure("Слишком большой шаблон")
@@ -2931,7 +3017,7 @@ class Session:
                         raise Failure("Неверный UUID " + k)
                 elif not isinstance(v, str):
                     raise Failure("Неверный тип поля " + k)
-                self.assign(x, k, v)
+                self.assign(x, k, description_text(v) if k == 'description' else v)
             x['FormID'] = str(uuid.uuid4())
             x.update(customer=self.current_customer, initiator=self.current_customer)
             b.update(x)
@@ -3068,7 +3154,7 @@ PAGE = r"""
 <!doctype html>
 <html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ДИВО ДС 10.2.0 · Служба поддержки</title>
+<title>ДИВО ДС 10.4.1 · Служба поддержки</title>
 <script>
 // Apply the saved palette before the first paint. Only preferences are stored.
 function preference(key, options){
@@ -3654,6 +3740,8 @@ button.qrow:hover:not(:disabled){background:var(--soft);box-shadow:inset 3px 0 v
 #queueTable .qrow{display:grid;grid-template-columns:var(--tracks);gap:10px;padding:12px 16px}
 #queueTable .qrow>:last-child{display:block}
 #queueTable .qhead{padding-block:10px}
+.qCell time{white-space:nowrap;font-variant-numeric:tabular-nums}
+.qCell time small{display:block;font-size:11px;color:var(--muted);margin-top:2px}
 #queueList .qrow{cursor:pointer;background:var(--card)}
 #queueList .qrow:hover,#queueList .qrow:focus-within{box-shadow:inset 3px 0 var(--primary);background:var(--soft)}
 #queueList .subject{display:block;text-align:left;border:0;border-radius:3px;max-width:100%;color:var(--ink);background:none;padding:0;overflow-wrap:anywhere}
@@ -3710,6 +3798,31 @@ a.extValue .ic{width:12px;height:12px;margin-left:2px;vertical-align:-1px;stroke
  #qColumns{flex:1 1 32%}
  #queueName{font-size:21px}
 }
+#sortDialog{width:min(720px,95vw)}
+#sortDialog h2{margin:0}
+.sortLine{display:grid;align-items:center;grid-template-columns:20px minmax(0,1fr) 146px repeat(3,34px);gap:6px;margin:8px 0}
+.sortLine select,.sortLine button{width:100%;min-width:0;padding-inline:5px;font-size:13px}
+.sortLine b{color:var(--acc)}
+#sortAdd{width:100%;margin:6px 0 14px;color:var(--acc)}
+#sortRange input{width:17px;height:17px;vertical-align:middle;accent-color:var(--primary)}
+#sortInfo{display:flex;align-items:center;flex-wrap:wrap;gap:7px;margin-top:10px}
+#sortInfo button{background:var(--soft);color:var(--acc);font-size:12px;min-height:26px;height:auto;padding:4px 9px;border:0}
+#sortInfo small{color:var(--muted)}
+#queueHead .sortHead{border:0;min-width:0;min-height:24px;line-height:1.3;padding:0;height:auto;white-space:normal;justify-content:flex-start;text-align:left;font:inherit;color:inherit;background:transparent}
+#queueHead .sortHead:hover,#queueHead .sortHead.active{color:var(--acc);text-decoration:underline}
+@media(max-width:590px){
+ .sortLine{grid-template-columns:18px minmax(0,1fr) repeat(3,32px);margin-block:14px}
+ .sortLine select{grid-column:2/-1}
+ .sortLine button:first-of-type{grid-column:2}
+}
+</style><style>
+#tplDialog{width:min(620px,93vw);max-height:90vh;overflow:auto}
+#tplFields{max-height:43vh;overflow:auto;margin:12px 0}
+#tplFields label{white-space:pre-wrap;display:flex;gap:10px;padding:9px 4px;align-items:center;border-bottom:1px solid #8999ac44;overflow-wrap:anywhere}
+#tplFields input{width:18px;height:18px;flex:none}
+#tplName{display:block;width:100%;margin-top:6px}
+#connection{display:block;color:inherit;font-size:12px}
+#connection.lost{color:#bd5400;background:#fff1d9;padding:2px 5px;border-radius:4px}
 </style></head>
 <body>
 <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -3762,7 +3875,7 @@ a.extValue .ic{width:12px;height:12px;margin-left:2px;vertical-align:-1px;stroke
  <form id="quick" class="control" hidden><svg class="ic"><use href="#i-search"/></svg><input id="quickText" type="search" autocomplete="off" maxlength="200" placeholder="Поиск по всем полям" aria-label="Быстрый поиск по всем полям"><kbd>/</kbd></form>
  <button class="go" id="createQuick" hidden><svg class="ic"><use href="#i-plus"/></svg>Создать</button>
  <button id="userpic" hidden title="Мой профиль" aria-label="Мой профиль"></button>
- <div id="account" hidden><span id="who"></span><small id="domain"></small></div>
+ <div id="account" hidden><span id="who"></span><small id="domain"></small><small id="connection" role="status"></small></div>
  <div class="toggle" id="theme" role="group" aria-label="Тема оформления">
   <button data-theme="light" title="Светлая тема" aria-label="Светлая тема"><svg class="ic"><use href="#i-sun"/></svg></button>
   <button data-theme="system" title="Как в системе" aria-label="Как в системе"><svg class="ic"><use href="#i-auto"/></svg></button>
@@ -3835,7 +3948,7 @@ a.extValue .ic{width:12px;height:12px;margin-left:2px;vertical-align:-1px;stroke
    <button class="go" type="submit">Подтвердить</button><button type="button" id="otpcancel">Отмена</button>
   </form>
  </div>
- <small class="version">Локальная панель Аколы · v10.2.0</small>
+ <small class="version">Локальная панель Аколы · v10.4.1</small>
 </div>
 <div id="app" hidden>
  <div id="shade" hidden></div>
@@ -3855,7 +3968,7 @@ a.extValue .ic{width:12px;height:12px;margin-left:2px;vertical-align:-1px;stroke
    <button id="tx"><svg class="ic"><use href="#i-db"/></svg>Таблицы API</button>
    <button id="tp"><svg class="ic"><use href="#i-me"/></svg>Профиль</button>
   </details>
-  <small class="build">ДИВО ДС · версия 10.2.0</small>
+  <small class="build">ДИВО ДС · версия 10.4.1</small>
  </nav>
  <div id="desk">
  <div class="crumb"><span>Служба поддержки</span><span aria-hidden="true">/</span><strong id="trail">Новый инцидент</strong></div>
@@ -3887,9 +4000,10 @@ a.extValue .ic{width:12px;height:12px;margin-left:2px;vertical-align:-1px;stroke
     <form id="queueSearch">
      <div class="control"><svg class="ic"><use href="#i-search"/></svg><input id="qText" type="search" maxlength="200" aria-label="Поиск по полям заявки" placeholder="Поиск по всем полям"></div>
      <button id="qLook" class="multiBtn" type="button" aria-label="Поля поиска" aria-haspopup="dialog"></button>
-     <select id="queueOrder" aria-label="Сортировка"><option value="-sys_updated_on">По обновлению</option><option value="-sys_created_on">Сначала новые</option><option value="sys_created_on">Сначала старые</option><option value="number_task">По номеру</option></select>
+     <button type="button" id="queueOrder" aria-haspopup="dialog" aria-label="Сортировка по столбцам">Сортировка</button>
      <button type="submit" class="go">Найти</button><button type="button" id="qClear">Сбросить</button>
     </form>
+    <div id="sortInfo" aria-label="Порядок сортировки"></div>
     <button type="button" id="qStop" hidden>Остановить поиск</button> <small id="qProgress" role="status"></small><small id="queueWarnings" hidden></small>
    </div>
    <div id="queueScroll"><div id="queueTable"><div id="queueHead" class="qrow qhead"></div>
@@ -3928,7 +4042,7 @@ a.extValue .ic{width:12px;height:12px;margin-left:2px;vertical-align:-1px;stroke
    <input type="file" id="ticketInput" multiple hidden><div class="picked" id="ticketPicked"></div>
    <small>До 10 файлов, всего до 25 МиБ. Отправка после подтверждения.</small><div id="attached" role="status"></div>
   </div>
-    <div class="bar actions" id="eb" hidden><button id="st">Сменить статус</button><button id="eauto">Автоназначение</button><button class="go" id="commit">Сохранить изменения</button></div>
+    <div class="bar actions" id="eb" hidden><button id="st">Сменить статус</button><button id="ticketTemplate">Создать шаблон</button><button id="eauto">Автоназначение</button><button class="go" id="commit">Сохранить изменения</button></div>
    </div>
    <aside id="side" class="panel" aria-label="Активность по заявке" tabindex="-1" hidden>
     <div class="tabs">
@@ -3958,6 +4072,16 @@ a.extValue .ic{width:12px;height:12px;margin-left:2px;vertical-align:-1px;stroke
  <div id="multiItems"></div><small id="multiEmpty" hidden>Совпадений нет</small>
  <div class="bar pickFoot"><button id="multiCancel">Отмена</button><button class="go" id="multiApply">Применить</button></div>
 </dialog>
+<dialog id="sortDialog" aria-labelledby="sortTitle">
+ <div class="pickTop"><h2 id="sortTitle">Сортировка заявок</h2><button id="sortClose" class="iconbtn" aria-label="Закрыть">×</button></div>
+ <p class="muted">Сначала по первому столбцу, при совпадении — по следующему. Стрелки справа меняют порядок.</p>
+ <div id="sortRows"></div>
+ <select id="sortAdd" aria-label="Добавить столбец"></select>
+ <p id="sortFast" class="muted">Этот порядок применяется ко всей очереди на сервере.</p>
+ <div id="sortRange"><label><input id="sortWhole" type="checkbox"> Загрузить и отсортировать всю очередь с учётом фильтров</label>
+ <p class="muted">Без отметки сортируются показанные строки. Для всей очереди загрузка может занять время. Обновление вручную.</p></div>
+ <div class="bar pickFoot"><button id="sortReset" class="textAction">По умолчанию</button><button id="sortCancel">Отмена</button><button class="go" id="sortApply">Применить</button></div>
+</dialog>
 <dialog id="colDlg" aria-labelledby="colTitle">
  <div class="pickTop"><h2 id="colTitle">Столбцы очереди</h2><button class="iconbtn" id="colClose" aria-label="Закрыть">×</button></div>
  <p class="muted" id="colHint"></p>
@@ -3983,6 +4107,15 @@ a.extValue .ic{width:12px;height:12px;margin-left:2px;vertical-align:-1px;stroke
  <div class="compare"><h3 id="beforetitle">Было</h3><p id="beforetext"></p><h3 id="aftertitle">Станет</h3><p id="aftertext"></p><div id="reviewfiles"></div></div>
  <small id="reviewhint"></small>
  <form method="dialog" class="bar"><button value="cancel" autofocus>Вернуться</button><button id="reviewok" value="save" class="go">Сохранить</button></form>
+</dialog>
+<dialog id="tplDialog" aria-labelledby="tplTitle">
+ <form id="tplForm">
+ <h2 id="tplTitle">Шаблон нового инцидента</h2>
+ <label>Название шаблона<input required maxlength="64" id="tplName" autocomplete="off"></label>
+ <p>Выберите поля из карточки с учётом ваших правок. Остальные получат значения новой формы. Потребитель и инициатор определятся при загрузке.</p>
+ <div id="tplFields"></div>
+ <div class="bar"><button type="button" id="tplCancel">Отмена</button><button class="go" type="submit">Продолжить</button></div>
+ </form>
 </dialog>
 <dialog id="dlg"><h2 id="dlgtitle">Выбор значения</h2><input id="q" aria-label="Поиск по списку" placeholder="Введите название или почту"><div id="list"></div><div class="bar"><span id="count" class="muted"></span><form method="dialog"><button>Закрыть</button></form></div></dialog>
 <script>
@@ -4305,7 +4438,7 @@ function icon(name){
 function currentView(){return [...builtins,...savedViews].find(v=>v.id===activeView)||builtins[0]}
 function initQueues(key){
  queueKey=key?'divo.queues.'+key:'';savedViews=[];catalog=null;activeView='all';
- queueFilter=null;pages=[];stopAuto();picked={};queueColumns=[...defaultCols];queueSeconds=0;
+ queueFilter=null;pages=[];stopAuto();sortKeys=['-updated'];sortWhole=false;$('sortInfo').replaceChildren();picked={};queueColumns=[...defaultCols];queueSeconds=0;
  $('qInterval').value='0';$('qAutoState').textContent='';$('queueHead').replaceChildren();
  for(const id of ['queueList','views','qType','qGroup','qPriority','qState','qLook','queueCount','queueWarnings','queueEmpty'])$(id).replaceChildren();
  $('qText').value='';$('queueName').textContent='Все заявки';$('qMore').hidden=true;
@@ -4363,8 +4496,155 @@ const allCols=[
  ['state','Статус'],['priority','Приоритет'],['sla','Время решения · SLA'],['work_group','Группа поддержки'],
  ['agent','Исполнитель'],['initiator','Инициатор'],['customer','Потребитель'],['created','Дата создания'],['updated','Дата обновления']
 ];
-const defaultCols=allCols.slice(0,9).map(x=>x[0]).concat('updated');
+const defaultCols=allCols.slice(0,9).map(x=>x[0]).concat('created','updated');
 let picked={},queueColumns=[...defaultCols],queueSeconds=0,pages=[],returnY=0;
+const sortNames=Object.fromEntries(allCols);
+sortNames.external='Внешний номер';
+const nativeOrders={'-updated':'-sys_updated_on','-created':'-sys_created_on',created:'sys_created_on',number:'number_task'};
+const collator=new Intl.Collator('ru',{numeric:true,sensitivity:'base'});
+let sortKeys=['-updated'],sortWhole=false,sortDraft=[],sortPage=0,sortLength=30,sorting=false;
+const bare=k=>k.replace(/^-/,'');
+const flip=k=>k.startsWith('-')?k.slice(1):'-'+k;
+const direction=k=>k.startsWith('-')?'↓':'↑';
+function readKeys(v){
+ const keys=[];
+ for(const k of Array.isArray(v.sortKeys)?v.sortKeys:[]){
+  if(typeof k==='string'&&Object.hasOwn(sortNames,bare(k))&&!keys.some(x=>bare(x)===bare(k)))keys.push(k)
+ }
+ return keys.length?keys:[Object.keys(nativeOrders).find(k=>nativeOrders[k]===v.order)||'-updated']
+}
+function isNative(keys){return keys.length===1&&!!nativeOrders[keys[0]]}
+function sortVal(r,k){
+ if(k==='created'||k==='updated'){
+  const n=Date.parse(k==='created'?r.sys_created_on:r.updated);
+  return Number.isFinite(n)?n:null
+ }
+ if(k==='sla'){
+  const s=r.sla;
+  if(!s)return null;
+  if(s.mode==='breached')return -Number.MAX_VALUE;
+  if(Number.isFinite(s.seconds))return s.seconds;
+  if(s.mode==='done'&&Number.isFinite(s.elapsed_seconds))return s.elapsed_seconds;
+  return null
+ }
+ const text=String(r[k]??'').trim();
+ if(!text||text==='—')return null;
+ if(k==='priority'){
+  const rank=['низший','низкий','средний','высокий','очень высокий','критический','наивысший'].indexOf(text.toLowerCase());
+  if(rank>=0)return '0'+rank
+ }
+ return text
+}
+function sortRows(rows,keys){
+ const mapped=rows.map(r=>({r,values:keys.map(k=>sortVal(r,bare(k)))}));
+ mapped.sort((a,b)=>{
+  for(let i=0;i<keys.length;i++){
+   const x=a.values[i],y=b.values[i];
+   if(x==null||y==null){if(x===y)continue;return x==null?1:-1}
+   const cmp=typeof x==='number'&&typeof y==='number'?x-y:collator.compare(x,y);
+   if(cmp)return keys[i].startsWith('-')?-cmp:cmp
+  }
+  return collator.compare(a.r.number,b.r.number)||collator.compare(a.r.id,b.r.id)
+ });
+ return mapped.map(x=>x.r)
+}
+function sortSummary(){
+ const button=$('queueOrder');
+ button.textContent='Сортировка · '+sortKeys.length;
+ button.title=sortKeys.map((k,i)=>(i+1)+'. '+sortNames[bare(k)]+' '+direction(k)).join('\n');
+ const info=$('sortInfo');
+ info.replaceChildren(...sortKeys.map((k,i)=>{
+  const b=el('button',(i+1)+' · '+sortNames[bare(k)]+' '+direction(k),()=>changeKey(bare(k),true));
+  b.title='Поменять направление';return b
+ }));
+ const hint=el('small',isNative(sortKeys)?'Вся очередь':sortWhole?'Вся очередь · ручное обновление':'Загруженные строки');
+ info.append(hint)
+}
+function sortColumns(){
+ return [...new Set([...queueColumns,...sortKeys.map(bare)])]
+}
+function changeKey(key,add){
+ if(busy)return;
+ const index=sortKeys.findIndex(x=>bare(x)===key);
+ const choice=index<0?key:flip(sortKeys[index]);
+ const keys=add?[...sortKeys]:[choice];
+ if(add){if(index<0)keys.push(choice);else keys[index]=choice}
+ applySort(keys,sortWhole)
+}
+function applySort(keys,whole){
+ sortKeys=[...keys];sortWhole=whole&&!isNative(keys);
+ sortSummary();syncUpdate();sortPage=0;sortLength=30;
+ const query=filters();
+ if(!queueFilter||!pages.length||query.text!==queueFilter.text||
+    filterSignature({...query,sortKeys:queueFilter.sortKeys,order:queueFilter.order,sortWhole:queueFilter.sortWhole})!==filterSignature(queueFilter)||
+    (isNative(keys)&&query.order!==queueFilter.order)||query.columns.some(k=>!queueFilter.columns.includes(k))||
+    (sortWhole&&!pages.at(-1).snapshot)||(!sortWhole&&pages.at(-1).snapshot)){
+  run(()=>loadQueue());return
+ }
+ stopAuto();
+ queueFilter={...query,order:queueFilter.order};
+ for(const page of pages)page.applied=queueFilter;
+ if(pages.at(-1).snapshot)pages.at(-1).items=sortRows(pages.at(-1).items,keys);
+ paintQueue();scheduleAuto()
+}
+function renderSort(){
+ const rows=$('sortRows');rows.replaceChildren();
+ function control(text,tip,fn,disabled=false){
+  const b=el('button',text,fn);b.type='button';b.title=tip;b.setAttribute('aria-label',tip);b.disabled=disabled;return b
+ }
+ for(const [i,key] of sortDraft.entries()){
+  const k=bare(key),name=sortNames[k],row=el('div');row.className='sortLine';
+  const field=el('select');field.setAttribute('aria-label','Столбец '+(i+1));
+  for(const [id,text] of Object.entries(sortNames)){
+   if(id===k||!sortDraft.some(x=>bare(x)===id))field.add(new Option(text,id,false,id===k))
+  }
+  field.onchange=()=>{sortDraft[i]=(key.startsWith('-')?'-':'')+field.value;renderSort()};
+  const move=j=>{[sortDraft[i],sortDraft[j]]=[sortDraft[j],sortDraft[i]];renderSort()};
+  row.append(el('b',String(i+1)),field,
+   control(direction(key)+(key.startsWith('-')?' Убывание':' Возрастание'),'Сменить направление · '+name,()=>{sortDraft[i]=flip(key);renderSort()}),
+   control('↑','Поднять · '+name,()=>move(i-1),!i),control('↓','Опустить · '+name,()=>move(i+1),i===sortDraft.length-1),
+   control('×','Убрать · '+name,()=>{sortDraft.splice(i,1);renderSort()},sortDraft.length===1));
+  rows.append(row)
+ }
+ const add=$('sortAdd');add.replaceChildren(new Option('＋ Добавить столбец',''));
+ for(const [k,name] of Object.entries(sortNames))if(!sortDraft.some(x=>bare(x)===k))add.add(new Option(name,k));
+ add.disabled=add.options.length===1;
+ $('sortRange').hidden=isNative(sortDraft);
+ $('sortFast').hidden=!isNative(sortDraft)
+}
+$('queueOrder').onclick=()=>{stopAuto();sortDraft=[...sortKeys];$('sortWhole').checked=sortWhole;renderSort();$('sortDialog').showModal()};
+$('sortAdd').onchange=e=>{if(e.target.value){sortDraft.push(e.target.value);renderSort()}};
+$('sortReset').onclick=()=>{sortDraft=['-updated'];$('sortWhole').checked=false;renderSort()};
+$('sortApply').onclick=()=>{$('sortDialog').close();applySort(sortDraft,$('sortWhole').checked)};
+$('sortCancel').onclick=$('sortClose').onclick=()=>$('sortDialog').close();
+$('sortDialog').onclose=scheduleAuto;
+async function collectSorted(query){
+ const btn=$('qStop'),status=$('qProgress'),seen=new Set(),items=[];
+ let prev=null,partial=false;
+ sorting=true;stopScan=false;btn.disabled=false;btn.hidden=false;btn.textContent='Остановить загрузку';
+ try{
+  do{
+   status.textContent='Проверено заявок: '+(prev?.cursor||0)+' · Найдено: '+items.length;
+   const next=await fetchQueuePage(query,prev);
+   if(next.more&&next.cursor<=(prev?.cursor||0))throw Error('Акола не перешла к следующей странице.');
+   if(next.items.length&&next.items.every(x=>seen.has(x.id)))throw Error('Акола вернула повторную страницу.');
+   for(const x of next.items)if(!seen.has(x.id)){seen.add(x.id);items.push(x)}
+   partial=partial||next.partial;prev=next;
+  }while(prev.more&&!stopScan);
+  const note=[prev.more?'Загрузка остановлена. Отсортирована только загруженная часть.':null,
+   partial?'Часть полей недоступна.':null,prev.paging_note].filter(Boolean).join(' ');
+  return {...prev,snapshot:true,more:false,items:sortRows(items,query.sortKeys),count:items.length,
+    scanned:prev.cursor,paging_note:note,applied:query}
+ }finally{
+  sorting=false;btn.hidden=true;btn.textContent='Остановить поиск';status.textContent=''
+ }
+}
+function snapshotStep(mode,n){
+ if(mode==='prev'){sortPage=Math.max(0,sortPage-30);sortLength=30}
+ else if(mode==='append')sortLength+=30;
+ else if(sortPage+sortLength<n){sortPage+=sortLength;sortLength=30}
+}
+
 function listValues(raw){
  return [...new Set((Array.isArray(raw)?raw:[raw]).filter(v=>typeof v==='string'&&v))]
 }
@@ -4393,19 +4673,19 @@ function drawFilter([id,k,label,all]){
  }
 }
 function filterSignature(f){
- return JSON.stringify([f.scope,...dimensions.map(d=>selectedFields(d[1],f[d[1]]).sort()),f.text||'',f.order||'-sys_updated_on'])
+ return JSON.stringify([f.scope,...dimensions.map(d=>selectedFields(d[1],f[d[1]]).sort()),f.text||'',readKeys(f),!!f.sortWhole])
 }
 function syncUpdate(){
  const saved=currentView().filters;
  $('qUpdate').hidden=!saved||filterSignature(saved)===filterSignature(filters())
 }
 function filters(){
- return {scope:currentView().filters?.scope||currentView().id,...picked,text:$('qText').value.trim(),order:$('queueOrder').value,columns:[...queueColumns]}
+ return {scope:currentView().filters?.scope||currentView().id,...picked,text:$('qText').value.trim(),order:nativeOrders[sortKeys[0]]||'-sys_updated_on',sortKeys:[...sortKeys],sortWhole,columns:sortColumns()}
 }
 function setFilters(values){
  picked={};
  for(const dim of dimensions){const k=dim[1];picked[k]=selectedFields(k,values[k]);drawFilter(dim)}
- $('qText').value=values.text||'';$('queueOrder').value=values.order||'-sys_updated_on';syncUpdate();markTypes()
+ $('qText').value=values.text||'';sortKeys=readKeys(values);sortWhole=!!values.sortWhole&&!isNative(sortKeys);sortSummary();syncUpdate();markTypes()
 }
 function applySettings(v){
  queueColumns=Array.isArray(v.columns)?allCols.map(x=>x[0]).filter(k=>k==='number'||v.columns.includes(k)):[...defaultCols];
@@ -4501,7 +4781,7 @@ $('colApply').onclick=()=>{
  $('colDlg').close();
  run(async()=>{
   if(!queueFilter||!pages.length){await loadQueue();return}
-  queueFilter={...queueFilter,columns:[...queueColumns]};
+  queueFilter={...queueFilter,columns:sortColumns()};
   paintQueue();await refreshWindow()
  },'Обновление столбцов…')
 };
@@ -4515,6 +4795,17 @@ $('qInterval').onchange=()=>{
  if(v.filters){v.interval=seconds;storeViews()}
  autoState('');scheduleAuto()
 };
+function queueTime(raw){
+ if(!raw)return el('time','—');
+ const date=new Date(String(raw).replace(' ','T'));
+ if(!Number.isFinite(date.getTime()))return el('time',String(raw));
+ const fmt={timeZone:'Europe/Moscow'};
+ const day=date.toLocaleDateString('ru-RU',fmt);
+ const clock=date.toLocaleTimeString('ru-RU',{...fmt,hour:'2-digit',minute:'2-digit'});
+ const node=el('time',day);node.dateTime=date.toISOString();
+ node.title=day+' '+date.toLocaleTimeString('ru-RU',fmt)+' МСК';
+ node.append(el('small',clock+' МСК'));return node
+}
 function tableColumns(){
  const use=k=>queueColumns.includes(k);
  const groups=use('work_group')&&use('agent');
@@ -4526,15 +4817,21 @@ function tableColumns(){
  if(use('work_group'))cols.push(['work_group',groups?'Группа и исполнитель':'Группа',138,1.36]);
  if(!groups&&use('agent'))cols.push(['agent','Исполнитель',119,1.2]);
  for(const [k,name] of [['initiator','Инициатор'],['customer','Потребитель']])if(use(k))cols.push([k,name,125,1.2]);
- if(use('created'))cols.push(['created','Создана',85,.78]);
- if(use('updated'))cols.push(['updated','Обновлена',85,.78]);
+ if(use('created'))cols.push(['created','Дата создания',111,.92]);
+ if(use('updated'))cols.push(['updated','Обновлена',99,.86]);
  return cols
 }
 function drawHead(cols){
  const head=$('queueHead');
  head.replaceChildren(...cols.map(([key,title])=>{
-  const span=el('span',title);
-  if(key==='external')span.title='Номер заявки во внешней системе (GTOPS)';
+  const index=sortKeys.findIndex(k=>bare(k)===key);
+  const name=key==='work_group'?'Группа':key==='number'?'Номер':title;
+  const span=el('button',name+(index<0?' ↕':' '+direction(sortKeys[index])+(index+1)),e=>changeKey(key,e.shiftKey));
+  span.className='sortHead'+(index<0?'':' active');span.type='button';
+  span.title=sortNames[key]+' · Щелчок — сортировать, Shift + щелчок — добавить столбец';
+  span.setAttribute('aria-label',sortNames[key]+(index<0?'':', уровень '+(index+1)+(sortKeys[index].startsWith('-')?', по убыванию':', по возрастанию')));
+  if(key==='work_group'&&queueColumns.includes('agent'))span.textContent=span.textContent.replace('Группа','Группа и исполнитель');
+  if(key==='number'&&queueColumns.includes('title'))span.textContent=span.textContent.replace('Номер','Заявка');
   return span
  }));
  const table=$('queueTable');
@@ -4581,7 +4878,7 @@ function queueRow(x,cols,change){
     if(!x.agent)agent.className='emptyAgent';
     cell.append(agent)
    }
-  }else if(k==='created'||k==='updated')cell.append(el('time',when(k==='updated'?x.updated:x.sys_created_on)));
+  }else if(k==='created'||k==='updated')cell.append(queueTime(k==='updated'?x.updated:x.sys_created_on));
   else cell.append(el('span',x[k]||'—'));
   line.append(cell)
  }
@@ -4608,6 +4905,11 @@ $('typesNav').ontoggle=()=>{
  if($('typesNav').open&&!busy&&session&&!catalog)run(()=>loadCatalog(),'Получение типов…')
 };
 function queueButtons(){
+ const snap=pages.at(-1);
+ if(snap?.snapshot){
+  $('qPrev').hidden=sortPage===0;
+  $('qNext').hidden=$('qMore').hidden=sortPage+sortLength>=snap.items.length;return
+ }
  $('qPrev').hidden=pages.length<2;
  const done=!pages.length||!pages.at(-1).more;
  $('qNext').hidden=$('qMore').hidden=done
@@ -4622,7 +4924,7 @@ function stopAuto(){
  if(autoRequest){autoRequest.abort();autoRequest=null;autoState('')}
 }
 function canRefresh(){
- return !(queueFilter?.text&&queueFilter.search_fields?.some(k=>!['number_task','title'].includes(k)))&&queueSeconds>0&&session&&activeSection==='tq'&&!$('app').hidden&&!document.hidden&&
+ return !queueFilter?.sortWhole&&!(queueFilter?.text&&queueFilter.search_fields?.some(k=>!['number_task','title'].includes(k)))&&queueSeconds>0&&session&&activeSection==='tq'&&!$('app').hidden&&!document.hidden&&
     !busy&&!document.querySelector('dialog[open]')&&queueFilter&&pages.length
 }
 function scheduleAuto(){
@@ -4654,7 +4956,9 @@ function pageStart(){
 }
 function paintQueue(changed=new Set()){
  const last=pages.at(-1);if(!last)return;
- const start=pageStart(),rows=pages.slice(start).flatMap(r=>r.items),cols=tableColumns();
+ const start=pageStart(),cols=tableColumns();
+ const batch=pages.slice(start).flatMap(r=>r.items);
+ const rows=last.snapshot?last.items.slice(sortPage,sortPage+sortLength):isNative(sortKeys)?batch:sortRows(batch,sortKeys);
  const box=$('queueScroll'),left=box.scrollLeft,host=$('queueList');
  const top=Math.max(0,document.querySelector('header').getBoundingClientRect().bottom);
  const anchor=[...host.children].find(r=>r.getBoundingClientRect().bottom>top);
@@ -4663,7 +4967,7 @@ function paintQueue(changed=new Set()){
  drawHead(cols);
  const nodes=rows.map(x=>queueRow(x,cols,changed.has(x.id)));
  host.replaceChildren(...nodes);box.scrollLeft=left;
- const numbers=start===pages.length-1?String(start+1):(start+1)+'–'+pages.length;
+ const numbers=last.snapshot?String(1+Math.floor(sortPage/30))+(sortLength>30?'–'+Math.ceil((sortPage+rows.length)/30):''):start===pages.length-1?String(start+1):(start+1)+'–'+pages.length;
  $('queueCount').textContent='Стр. '+numbers+'  ·  Показано заявок: '+rows.length+(last.scanned?' · Проверено: '+last.scanned:'')+
    (last.count!=null?' из '+last.count:'')+(last.paging_note?' · '+last.paging_note:'');
  $('queueEmpty').textContent=last.more?'Совпадений пока нет. Продолжите поиск кнопкой «Далее».':'По доступным полям совпадений нет.';
@@ -4708,6 +5012,12 @@ async function fetchQueuePage(query,prev,signal){
 }
 async function refreshWindow(signal){
  if(!pages.length||!queueFilter)return;
+ if(queueFilter.sortWhole){
+  if(signal)return;
+  const result=await collectSorted(queueFilter);
+  sortPage=Math.min(sortPage,Math.max(0,Math.floor((result.items.length-1)/30)*30));
+  pages=[result];paintQueue();return
+ }
  const start=pageStart(),query=queueFilter;
  const before=new Map(pages.slice(start).flatMap(p=>p.items.map(x=>[x.id,x.external])));
  const updates=[],seen=new Set(),changed=new Set();
@@ -4730,23 +5040,26 @@ async function refreshWindow(signal){
  paintQueue(changed);autoState(changed.size?'Обновлены внешние номера: '+changed.size:'')
 }
 async function loadQueue(mode='fresh'){
+ if(mode!=='fresh'&&pages.at(-1)?.snapshot){
+  snapshotStep(mode,pages.at(-1).items.length);paintQueue();if(mode!=='append')window.scrollTo(0,0);return
+ }
  autoState('');
  if(mode==='prev'&&pages.length>1){
   pages.pop();
-  if((queueSeconds&&!queueFilter?.text)||JSON.stringify(pages.at(-1).applied.columns)!==JSON.stringify(queueColumns)){
+  if((queueSeconds&&!queueFilter?.text)||JSON.stringify(pages.at(-1).applied.columns)!==JSON.stringify(sortColumns())){
    try{await refreshWindow()}catch(e){paintQueue();throw e}
   }else paintQueue();
   window.scrollTo(0,0);return
  }
  const fresh=mode==='fresh'||!pages.length;
  if(fresh){
-  pages=[];queueFilter=filters();$('queueList').replaceChildren();drawHead(tableColumns());queueButtons();
+  sortPage=0;sortLength=30;pages=[];queueFilter=filters();$('queueList').replaceChildren();drawHead(tableColumns());queueButtons();
   $('queueEmpty').hidden=true;$('qTime').textContent='';$('queueCount').textContent='Загрузка…';markTypes();syncUpdate()
  }
  const prev=pages.at(-1);
  try{
-  if(!queueFilter&&prev)queueFilter={...prev.applied,columns:[...queueColumns]};
-  const result=await searchPages(queueFilter,prev);
+  if(!queueFilter&&prev)queueFilter={...prev.applied,columns:sortColumns()};
+  const result=queueFilter.sortWhole?await collectSorted(queueFilter):await searchPages(queueFilter,prev);
   if(!fresh){
    const ids=new Set(pages.flatMap(p=>p.items.map(x=>x.id)));
    const repeated=result.items.length&&result.items.every(x=>ids.has(x.id));
@@ -4765,8 +5078,8 @@ async function returnQueue(){
  if(!catalog)await selectView(activeView);
  else if(!pages.length){
   applySettings(currentView());setFilters(currentView().filters||{});await loadQueue()
- }else if(!queueFilter||(queueSeconds&&!queueFilter.text)){
-  if(!queueFilter)queueFilter={...pages.at(-1).applied,columns:[...queueColumns]};
+ }else if(!queueFilter||(queueSeconds&&!queueFilter.text&&!queueFilter.sortWhole)){
+  if(!queueFilter)queueFilter={...pages.at(-1).applied,columns:sortColumns()};
   await refreshWindow()
  }
  window.scrollTo(0,returnY)
@@ -4781,7 +5094,7 @@ $('qMore').onclick=()=>run(()=>loadQueue('append'));
 $('qNext').onclick=()=>run(()=>loadQueue('next'));
 $('qPrev').onclick=()=>run(()=>loadQueue('prev'));
 $('queueSearch').onsubmit=e=>{e.preventDefault();run(()=>loadQueue())};
-$('queueOrder').onchange=()=>run(()=>loadQueue());
+
 $('qText').oninput=syncUpdate;
 $('qText').onsearch=()=>{if(!$('qText').value)run(()=>loadQueue())};
 $('qClear').onclick=()=>run(async()=>{
@@ -4838,7 +5151,7 @@ for(const which of ['draft','ticket','chat']){
  }
 }
 function requireScope(a,d){
- if(['commentcreate','commentedit','upload'].includes(a))return {...d,ticket_id:ticket.id,revision:ticket.revision};
+ if(['commentcreate','commentedit','upload'].includes(a)||(a==='save'&&d.source==='ticket'))return {...d,ticket_id:ticket.id,revision:ticket.revision};
  return {...d,form_id:formId}
 }
 async function approved(a,d,which,preview){
@@ -4914,6 +5227,7 @@ function showPassword(show){
 }
 $('reveal').onclick=()=>showPassword($('pass').type==='password');
 function signedIn(login=''){
+ startHeartbeat(!!login);
  const active=!!login;
  document.body.classList.toggle('authed',active);
  for(const id of ['menu','quick','userpic','createQuick'])$(id).hidden=!active;
@@ -5006,13 +5320,66 @@ function loggedOut(clear=true){resetExtra();initQueues('');if(clear){selections.
  signedIn();$('attached').textContent='';renderFiles('draft');view='chat';$('workspace').hidden=true;updateJump();
  $('draft').replaceChildren();$('ticket').replaceChildren();$('head').textContent='';$('dirty').textContent='';$('eb').hidden=true;
  $('side').hidden=true;$('hist').replaceChildren();syncComment();$('num').value='';$('log').textContent='';$('logpanel').hidden=true}
+let beatTimer, beatActive=false, beatDelay=5000, beatLost=false, beatOwner='',beatLast=0;
+function planBeat(ms){
+ clearTimeout(beatTimer);
+ if(beatOwner&&beatOwner===session)beatTimer=setTimeout(probeConnection,ms)
+}
+function connectionLabel(text,lost=false){
+ $('connection').textContent=text;$('connection').classList.toggle('lost',lost)
+}
+function startHeartbeat(active){
+ beatOwner=active?session:'';
+ beatLost=false;beatDelay=5000;beatLast=Date.now();
+ connectionLabel(active?'На связи':'');planBeat(60000)
+}
+function connectionLost(){
+ if(!beatOwner||beatOwner!==session||beatLost)return;
+ beatLost=true;connectionLabel('Восстанавливаем связь…',true);planBeat(beatDelay)
+}
+async function probeConnection(){
+ const owner=beatOwner;
+ if(!owner||owner!==session)return;
+ if(beatActive){planBeat(3000);return}
+ beatActive=true;
+ const ctrl=new AbortController(),limit=setTimeout(()=>ctrl.abort(),75000);
+ try{
+  await call('heartbeat',{},[],ctrl.signal);
+  if(owner!==beatOwner)return;
+  const recovered=beatLost;
+  beatLost=false;beatDelay=5000;beatLast=Date.now();
+  connectionLabel(recovered?'Связь восстановлена':'На связи');planBeat(60000);
+  if(recovered&&canRefresh())scheduleAuto()
+ }catch(e){
+  if(owner!==beatOwner){if(!session&&e.name!=='AbortError')notice(e.message,true);return}
+  if(beatLost)beatDelay=Math.min(60000,beatDelay*2);
+  beatLost=true;
+  connectionLabel('Повтор через '+beatDelay/1000+' с',true);planBeat(beatDelay)
+ }finally{clearTimeout(limit);beatActive=false}
+}
+window.addEventListener('online',()=>planBeat(0));
+window.addEventListener('offline',connectionLost);
+document.addEventListener('visibilitychange',()=>{
+ if(!document.hidden&&(beatLost||Date.now()-beatLast>45000))planBeat(0)
+});
+
 async function call(a,d={},files=[],signal){
  const edit=['upload','attachments','chat','history','states','diff','commit','commentcreate','commentedit','commentprepare','commentmeta'].includes(a)||(['auto','options'].includes(a)&&d.mode==='edit');
  if(edit){if(!ticket)throw Error('Сначала откройте заявку');d={...d,ticket_id:ticket.id,revision:ticket.revision}}
  const packed=files.length>0;
  const body=packed?new Blob([JSON.stringify(d),'\n',...files]):JSON.stringify(d);
- const response=await fetch('/api/'+a,{signal,method:'POST',headers:{'X-App':'1','X-Session':session,'Content-Type':packed?'application/octet-stream':'application/json'},cache:'no-store',body});
- const r=await response.json();
+ const owner=session;
+ let response,r;
+ try{
+  response=await fetch('/api/'+a,{signal,method:'POST',headers:{'X-App':'1','X-Session':session,'Content-Type':packed?'application/octet-stream':'application/json'},cache:'no-store',body});
+  r=await response.json()
+ }catch(e){
+  if(signal?.aborted)throw e;
+  if(owner&&owner===session)connectionLost();
+  throw Error('Нет ответа от приложения. Перед повторной отправкой проверьте результат.')
+ }
+ if(owner&&owner!==session)throw new DOMException('Aborted','AbortError');
+ if(r.offline&&owner){connectionLost();throw Error(r.error+' Восстанавливаем связь. Перед повторной отправкой проверьте результат.')}
  if(signal?.aborted)throw new DOMException('Aborted','AbortError');
  if(response.status===401){loggedOut(false);throw Error(r.error||'Сессия истекла. Войдите заново.')}
  if(r.log&&!signal)journal(r.log);
@@ -5211,6 +5578,39 @@ $('logout').onclick=()=>run(async()=>{if((draftDirty||Object.keys(changes).lengt
 $('read').onclick=()=>run(()=>openTicket($('num').value),'Открытие заявки…');
 $('num').onkeydown=e=>{if(e.key==='Enter')$('read').click()};
 $('auto').onclick=()=>run(async()=>{await flushDraft();await call('auto',{mode:'create'});draftDirty=true});
+$('ticketTemplate').onclick=()=>{
+ if(!ticket||busy)return;
+ const box=$('tplFields'), keys=ticket.template_keys;
+ box.replaceChildren();
+ $('tplName').value=('По заявке '+ticket.number).slice(0,64);
+ for(const f of ticket.fields){
+  const v=Object.hasOwn(changes,f.k)?changes[f.k]:f.v;
+  if(!keys.includes(f.k)||!v)continue;
+  const row=el('label'),check=el('input');
+  check.type='checkbox';check.value=f.k;check.checked=f.k!=='agent';
+  const text=f.ref?T[f.k].c.textContent:String(v);
+  const caption=f.k==='request'?'Операция с услугой и категорией':f.name;
+  row.append(check,el('span',caption+' · '+text));box.append(row)
+ }
+ $('tplDialog').showModal();$('tplName').select()
+};
+$('tplCancel').onclick=()=>$('tplDialog').close();
+$('tplForm').onsubmit=e=>{
+ e.preventDefault();
+ const name=$('tplName').value.trim(), rows=[...$('tplFields').querySelectorAll('input:checked')];
+ const fields=rows.map(x=>x.value);
+ if(!name||!fields.length){alert('Введите название и отметьте поля');return}
+ if(fields.includes('agent')&&!fields.includes('work_group')){alert('Выберите группу для исполнителя');return}
+ if(fields.includes('task_policy')&&!fields.includes('request')){alert('Для SLA выберите операцию');return}
+ const edits=Object.fromEntries(Object.entries(changes).filter(([k])=>fields.includes(k)));
+ $('tplDialog').close();
+ run(()=>approved('save',{source:'ticket',name,fields,edits},null,{
+  title:'Создать шаблон инцидента?',context:name+' · '+ticket.number,
+  text:rows.map(x=>x.parentElement.textContent).join('\n'),
+  hint:'Одноимённый шаблон будет заменён. Исходная заявка и черновик останутся без изменений.',
+  submit:'Сохранить шаблон'}))
+};
+
 $('eauto').onclick=()=>run(async()=>{const r=await call('auto',{mode:'edit'});for(const k in r.pair)set(k,r.pair[k])});
 $('st').onclick=()=>run(async()=>{const r=await call('states');picker(r.items,i=>{changes.state=i.id;drawTicketHead(ticket.number,i.text,ticket.state);updateDirty()},'Допустимые статусы',false,'state')});
 $('commit').onclick=()=>run(async()=>{
@@ -5381,7 +5781,7 @@ class LocalServer(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "DIVO-DS/10.2.0"
+    server_version = "DIVO-DS/10.4.1"
     sys_version = ""
 
     def setup(self):
@@ -5495,7 +5895,7 @@ class Handler(BaseHTTPRequestHandler):
                     try:
                         result = session.web_action(action, data, binary)
                     except (Failure, KeyError, ValueError, TypeError, OSError) as e:
-                        result = {"error": session.redact(str(e))[:2000]}
+                        result = {"error": session.redact(str(e))[:2000], "offline": isinstance(e, Disconnected)}
                         code = 400
                     except Exception:
                         result, code = {"error": "Внутренняя ошибка. Проверьте данные и заново откройте форму."}, 500
@@ -5541,7 +5941,7 @@ def open_panel(url):
 def serve_panel(server, *, auto_open, demo=False):
     # LocalServer has already bound the port and started listening.
     url = f"http://127.0.0.1:{server.server_address[1]}/"
-    console("\nДобро пожаловать в ДИВО ДС!  |  Панель заявок Аколы  v10.2.0")
+    console("\nДобро пожаловать в ДИВО ДС!  |  Панель заявок Аколы  v10.4.1")
     if demo:
         console("Деморежим без Аколы. Вход: demo / demo. Заявка: INC0000001")
     else:
@@ -6415,6 +6815,95 @@ def self_test(demo_port=None, auto_open=False):
             self.assertEqual(profile["login"],"alice")
             self.assertNotIn("access",profile)
             self.assertFalse(any(c[1] in ("PUT","PATCH","DELETE") for c in self.s.calls))
+
+        def test_description_breaks(self):
+            raw="Добрый день!<br>Текст<BR /><br/>x < 3 и <host><br>"
+            plain="Добрый день!\nТекст\n\nx < 3 и <host>\n"
+            self.s.db[A]["description"]=raw
+            scope=self.read()
+            def desc(fields):
+                return next(f["v"] for f in fields if f["k"]=="description")
+            self.assertEqual(desc(self.s.ticket_view()["fields"]),plain)
+            self.assertEqual(self.s.STATE["old"]["description"],raw)
+            self.assertEqual(self.s.act("diff",dict(scope,changes={"description":plain}))["count"],0)
+            data=self.s.ticket_template(dict(scope,fields=["description"]))
+            self.assertEqual(data["description"],plain)
+            data["description"]=raw
+            atomic_json(self.s.folder/"legacy.json",data)
+            self.assertEqual(desc(self.s.act("load",{"name":"legacy"})["draft"]),plain)
+            self.assertFalse(self.writes("PATCH"))
+            result=self.s.act("commit",self.confirmed(scope,{"description":plain+"Готово"}))
+            self.assertEqual(desc(result["ticket"]["fields"]),plain+"Готово")
+            self.assertEqual(len(self.writes("PATCH")),1)
+            self.assertEqual(description_text("а\r\nб\rв"),"а\nб\nв")
+
+        def test_ticket_to_template(self):
+            scope=self.read()
+            before=deepcopy(self.s.body)
+            old=deepcopy(self.s.STATE['old'])
+            data=dict(scope,source="ticket",name="Заявка 1.1",fields=["title"],edits={"title":"Новая тема 1.1"})
+            nonce=self.s.web_action("preparewrite",dict(action="save",payload=data))
+            self.s.web_action("save",dict(data,**nonce))
+            self.assertEqual(self.s.body,before)
+            self.assertEqual(self.s.STATE['old'],old)
+            self.s.act("load",{"name":data["name"]})
+            self.assertEqual(self.s.body["title"],"Новая тема 1.1")
+            self.assertEqual(self.s.body["state"],INITIAL["state"])
+            self.assertNotEqual(self.s.body["FormID"],before["FormID"])
+            for k in ["id","state","number_task","customer","filesmessage"]:
+                with self.assertRaises(Failure):
+                    self.s.ticket_template(dict(data,fields=[k],edits={}))
+            with self.assertRaises(Failure):
+                self.s.ticket_template(dict(data,revision="stale"))
+
+        def test_reconnect_after_failed_renewal(self):
+            self.read()
+            revision=self.s.ticket_revision
+            token=self.s.token
+            self.s.STATE["at"]-=241
+            with patch.object(self.s,"api",side_effect=Disconnected("offline")):
+                with self.assertRaises(Disconnected):
+                    self.s.web_action("heartbeat",{})
+            self.assertEqual(self.s.token,token)
+            self.s.calls.clear()
+            self.assertTrue(self.s.web_action("heartbeat",{})["connected"])
+            self.assertEqual([c[0] for c in self.s.calls],["/api/token/refresh/","/api/user/me"])
+            self.assertEqual(self.s.ticket_revision,revision)
+            self.assertEqual(self.s.token,"mock-refreshed")
+        def test_reconnect_wire(self):
+            from email.message import Message
+            def response(code, obj):
+                r=io.BytesIO(json.dumps(obj).encode())
+                r.code=code
+                r.headers=Message()
+                r.headers["Content-Type"]="application/json"
+                return r
+            for method in ("GET", "PATCH"):
+                s=Session()
+                s.api=LoopbackUpload.transport.__get__(s)
+                s.base="http://127.0.0.1:1"
+                s.token="expired"
+                s.STATE["at"]=time.monotonic()
+                with patch.object(s.client,"open",side_effect=[
+                        response(401,{}),response(200,{"access":"fresh"}),response(200,{"connected":True})]) as op:
+                    if method=="GET":
+                        self.assertTrue(s.web_action("heartbeat",{})["connected"])
+                        self.assertEqual(op.call_count,3)
+                    else:
+                        with self.assertRaises(Failure):
+                            s.api("/api/table/task/test",body={},method="PATCH")
+                        self.assertEqual(op.call_count,2)
+                    self.assertEqual(s.token,"fresh")
+                    self.assertEqual(op.call_args_list[1].args[0].full_url,s.base+"/api/token/refresh/")
+                s.STATE["at"]-=241
+                with patch.object(s.client,"open",side_effect=[URLError(TimeoutError()),response(503,{}),response(401,{})]):
+                    for _ in range(2):
+                        with self.assertRaises(Disconnected):
+                            s.act("heartbeat",{})
+                        self.assertEqual(s.token,"fresh")
+                    with self.assertRaises(Failure):
+                        s.act("heartbeat",{})
+                    self.assertFalse(s.token)
 
         def test_refresh_without_password_and_no_write_replay(self):
             self.assertEqual(self.s.password,"")
@@ -7296,7 +7785,7 @@ def self_test(demo_port=None, auto_open=False):
                         with e:
                             return e.code,json.load(e)
                 with urlopen(url,timeout=5) as r:
-                    self.assertIn(b"v10.2.0",r.read())
+                    self.assertIn(b"v10.4.1",r.read())
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     logins=list(pool.map(lambda name:post("login",{"login":name,"password":"secret"}),["x","y"]))
                 self.assertEqual([x[0] for x in logins],[200,200])
@@ -7413,7 +7902,7 @@ def self_test(demo_port=None, auto_open=False):
             def do_GET(self):
                 if not self.local() or urlsplit(self.path).path != "/":
                     return self.reply(b"", "text/plain", 404)
-                demo_page = PAGE.replace("Локальная панель Аколы · v10.2.0",
+                demo_page = PAGE.replace("Локальная панель Аколы · v10.4.1",
                                          "ДЕМО · локальные вымышленные данные")
                 demo_page = demo_page.replace("<h1>Вход в Аколу</h1>", "<h1>Вход в деморежим</h1>")
                 demo_page = demo_page.replace("Введите рабочий email целиком, включая домен.",
